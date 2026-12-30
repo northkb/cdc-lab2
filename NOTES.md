@@ -11,9 +11,12 @@ commit you want to run. The full commit hash selects the published image.
 export IMAGE="ghcr.io/northkb/cdc-lab2:$(git rev-parse HEAD)"
 docker compose pull
 docker compose up -d
-curl http://127.0.0.1:8001/health
-docker compose down
+for port in 8001 8002 8003; do
+    curl --retry 5 --retry-connrefused "http://127.0.0.1:$port/health"
+done
 ```
+
+Stop the three nodes with `docker compose down`.
 
 ## Design decision
 
