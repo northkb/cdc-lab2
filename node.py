@@ -66,9 +66,6 @@ class Chat:
         self.seen[sender] = self.seen.get(sender, 0) + 1
         self.log.append(message)
 
-    def ready(self, seen):
-        return all(self.seen.get(node, 0) >= count for node, count in seen.items())
-
     def receive(self, packet):
         sender = packet["message"]["from"]
         sequence = packet["seen"].get(sender, 0) + 1
@@ -78,7 +75,7 @@ class Chat:
         # Delivering a dependency can unblock messages from other senders.
         while self.pending:
             for key, item in self.pending.items():
-                if self.ready(item["seen"]):
+                if covers(self.seen, item["seen"]):
                     break
             else:
                 return
@@ -89,7 +86,36 @@ class Chat:
             self.show(message)
 
 
+def covers(clock, other):
+    """Check component-wise dominance, including equality."""
+    return all(clock.get(node, 0) >= count for node, count in other.items())
+
+
+class Store:
+    def __init__(self):
+        self.versions = {}
+        self.counters = {}
+
+    def write(self, key, value, context):
+        clock = context.copy()
+        clock[NODE_ID] = max(self.counters.get(key, 0), clock.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": clock}
+        self.accept(key, version)
+        broadcast("/replicate", {"key": key, "version": version})
+
+    def accept(self, key, version):
+        clock = version["vc"]
+        current = self.versions.get(key, [])
+        if any(covers(old["vc"], clock) for old in current):
+            return
+        # Keep concurrent siblings until a client sends a context covering both.
+        siblings = [old for old in current if not covers(clock, old["vc"])]
+        self.versions[key] = siblings + [version]
+        self.counters[key] = max(self.counters.get(key, 0), clock.get(NODE_ID, 0))
+
+
 chat = Chat()
+store = Store()
 
 
 def handle(method, path, body):
@@ -102,6 +128,16 @@ def handle(method, path, body):
         return 200, {}
     if method == "POST" and path == "/chat":
         chat.receive(body)
+        return 200, {}
+    if path.startswith("/kv/"):
+        key = path[4:]
+        if method == "GET":
+            return 200, {"versions": store.versions.get(key, [])}
+        if method == "PUT":
+            store.write(key, body["value"], body.get("context", {}))
+            return 200, {}
+    if method == "POST" and path == "/replicate":
+        store.accept(body["key"], body["version"])
         return 200, {}
     return 404, {"error": "unknown path"}
 
