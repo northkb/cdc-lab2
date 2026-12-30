@@ -1,37 +1,103 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One in-memory node. All local events are serialized by the same lock."""
 import json
 import os
+import threading
+import time
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",") if addr}
+outboxes = {peer: Queue() for peer in PEERS}
+lock = threading.Lock()
+
+
+def deliver(peer):
+    """A blocked connection stalls only this peer's FIFO queue."""
+    while True:
+        path, body = outboxes[peer].get()
+        while True:
+            conn = HTTPConnection(PEERS[peer], timeout=0.8)
+            try:
+                conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                if response.status == 200:
+                    break
+            except (OSError, HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.15)
+
+
+def broadcast(path, body):
+    for queue in outboxes.values():
+        queue.put((path, body))
+
+
+class Chat:
+    def __init__(self):
+        self.log = []
+        self.lamport = 0
+        self.received = set()
+
+    def say(self, text):
+        self.lamport += 1
+        message = {"from": NODE_ID, "text": text, "lamport": self.lamport}
+        self.log.append(message)
+        broadcast("/chat", message)
+
+    def receive(self, message):
+        key = (message["from"], message["lamport"])
+        if key in self.received:
+            return
+        self.received.add(key)
+        self.lamport = max(self.lamport, message["lamport"]) + 1
+        self.log.append(message)
+
+
+chat = Chat()
+
+
+def handle(method, path, body):
+    if method == "GET" and path == "/health":
+        return 200, {"node": NODE_ID}
+    if method == "GET" and path == "/log":
+        return 200, {"messages": chat.log.copy()}
+    if method == "POST" and path == "/say":
+        chat.say(body["text"])
+        return 200, {}
+    if method == "POST" and path == "/chat":
+        chat.receive(body)
+        return 200, {}
+    return 404, {"error": "unknown path"}
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
-        data = json.dumps(body).encode()
+    def request_json(self):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(size) or b"{}")
+            with lock:
+                status, answer = handle(self.command, self.path, body)
+        except (KeyError, ValueError, TypeError):
+            status, answer = 400, {"error": "invalid request"}
+        data = json.dumps(answer).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
-    def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-
-    def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
-
-    def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+    do_GET = do_POST = do_PUT = request_json
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    for peer in PEERS:
+        threading.Thread(target=deliver, args=(peer,), daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
