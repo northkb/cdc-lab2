@@ -37,15 +37,25 @@ def broadcast(path, body):
         queue.put((path, body))
 
 
+def merge_clock(target, other):
+    for node, value in other.items():
+        target[node] = max(target.get(node, 0), value)
+
+
 class Chat:
     def __init__(self):
         self.log = []
         self.lamport = 0
         self.received = set()
+        self.clock = {NODE_ID: 0}
 
     def say(self, text):
         self.lamport += 1
-        message = {"from": NODE_ID, "text": text, "lamport": self.lamport}
+        self.clock[NODE_ID] += 1
+        message = {
+            "from": NODE_ID, "text": text,
+            "lamport": self.lamport, "vc": self.clock.copy(),
+        }
         self.log.append(message)
         broadcast("/chat", message)
 
@@ -55,6 +65,8 @@ class Chat:
             return
         self.received.add(key)
         self.lamport = max(self.lamport, message["lamport"]) + 1
+        merge_clock(self.clock, message["vc"])
+        self.clock[NODE_ID] += 1
         self.log.append(message)
 
 
