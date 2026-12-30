@@ -46,7 +46,8 @@ class Chat:
     def __init__(self):
         self.log = []
         self.lamport = 0
-        self.received = set()
+        self.seen = {}
+        self.pending = {}
         self.clock = {NODE_ID: 0}
 
     def say(self, text):
@@ -56,18 +57,36 @@ class Chat:
             "from": NODE_ID, "text": text,
             "lamport": self.lamport, "vc": self.clock.copy(),
         }
-        self.log.append(message)
-        broadcast("/chat", message)
+        # Only messages already visible to the sender are dependencies.
+        broadcast("/chat", {"message": message, "seen": self.seen.copy()})
+        self.show(message)
 
-    def receive(self, message):
-        key = (message["from"], message["lamport"])
-        if key in self.received:
-            return
-        self.received.add(key)
-        self.lamport = max(self.lamport, message["lamport"]) + 1
-        merge_clock(self.clock, message["vc"])
-        self.clock[NODE_ID] += 1
+    def show(self, message):
+        sender = message["from"]
+        self.seen[sender] = self.seen.get(sender, 0) + 1
         self.log.append(message)
+
+    def ready(self, seen):
+        return all(self.seen.get(node, 0) >= count for node, count in seen.items())
+
+    def receive(self, packet):
+        sender = packet["message"]["from"]
+        sequence = packet["seen"].get(sender, 0) + 1
+        if self.seen.get(sender, 0) >= sequence:
+            return
+        self.pending[sender, sequence] = packet
+        # Delivering a dependency can unblock messages from other senders.
+        while self.pending:
+            for key, item in self.pending.items():
+                if self.ready(item["seen"]):
+                    break
+            else:
+                return
+            message = self.pending.pop(key)["message"]
+            self.lamport = max(self.lamport, message["lamport"]) + 1
+            merge_clock(self.clock, message["vc"])
+            self.clock[NODE_ID] += 1
+            self.show(message)
 
 
 chat = Chat()
