@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
@@ -114,6 +115,54 @@ class Store:
         self.counters[key] = max(self.counters.get(key, 0), clock.get(NODE_ID, 0))
 
 
+class Snapshot:
+    def __init__(self, balance):
+        self.balance = balance
+        self.open_channels = set(PEERS)
+        self.in_flight = {peer: [] for peer in PEERS}
+
+    def result(self):
+        return {
+            "done": not self.open_channels,
+            "balance": self.balance,
+            "in_flight": {peer: amounts.copy() for peer, amounts in self.in_flight.items()},
+        }
+
+
+class Bank:
+    def __init__(self):
+        self.balance = 1000
+        self.sent = 0
+        self.last_received = {}
+        self.snapshots = {}
+
+    def transfer(self, peer, amount):
+        if peer not in PEERS or type(amount) is not int or amount <= 0:
+            raise ValueError("invalid transfer")
+        self.balance -= amount
+        self.sent += 1
+        outboxes[peer].put(("/credit", {"from": NODE_ID, "seq": self.sent, "amount": amount}))
+
+    def credit(self, peer, seq, amount):
+        # FIFO delivery makes the last accepted sequence sufficient for retries.
+        if seq <= self.last_received.get(peer, 0):
+            return
+        self.last_received[peer] = seq
+        self.balance += amount
+        for snapshot in self.snapshots.values():
+            if peer in snapshot.open_channels:
+                snapshot.in_flight[peer].append(amount)
+
+    def mark(self, sid, sender=None):
+        # Local transfers and markers enter each FIFO under the same lock.
+        if sid not in self.snapshots:
+            self.snapshots[sid] = Snapshot(self.balance)
+            broadcast("/marker", {"id": sid, "from": NODE_ID})
+        if sender is not None:
+            self.snapshots[sid].open_channels.discard(sender)
+
+
+bank = Bank()
 chat = Chat()
 store = Store()
 
@@ -138,6 +187,26 @@ def handle(method, path, body):
             return 200, {}
     if method == "POST" and path == "/replicate":
         store.accept(body["key"], body["version"])
+        return 200, {}
+    if method == "GET" and path == "/balance":
+        return 200, {"balance": bank.balance}
+    if method == "GET" and path.startswith("/snapshot/"):
+        snapshot = bank.snapshots.get(path.removeprefix("/snapshot/"))
+        if snapshot is None:
+            return 404, {"error": "unknown snapshot"}
+        return 200, snapshot.result()
+    if method == "POST" and path == "/transfer":
+        bank.transfer(body["to"], body["amount"])
+        return 200, {}
+    if method == "POST" and path == "/credit":
+        bank.credit(body["from"], body["seq"], body["amount"])
+        return 200, {}
+    if method == "POST" and path == "/snapshot":
+        sid = uuid.uuid4().hex
+        bank.mark(sid)
+        return 200, {"id": sid}
+    if method == "POST" and path == "/marker":
+        bank.mark(body["id"], body["from"])
         return 200, {}
     return 404, {"error": "unknown path"}
 
